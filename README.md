@@ -94,7 +94,6 @@ prompts/tutor-system-prompt.md   the tutor prompt + a 10-case test set  ← the 
 n8n/01-studybridge-tutor.json    the whole backend
 web/index.html                   the interface, single file
 docs/PLAN.md                     day by day to 25 August, role split, video script
-archive/amagara/                 the epilepsy project this grew out of; see its docs/DECISION.md
 ```
 
 ## Deliberate limits
