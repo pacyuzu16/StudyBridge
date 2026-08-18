@@ -1,0 +1,205 @@
+{
+  "name": "Amagara - Weekly Clinic Summary",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "triggerAtDay": [
+                0
+              ],
+              "triggerAtHour": 18,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "id": "weekly-sunday-18:00",
+      "name": "Weekly Sunday 18:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -420,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select s.patient_id, s.patient_code, s.display_name, s.chat_id,\n       s.seizures_7d, s.longest_seconds, s.injuries_7d, s.uncertain_7d, s.last_event,\n       a.doses_scheduled_7d, a.doses_taken_7d, a.adherence_pct_7d,\n       (select count(*) from seizure_events e\n         where e.patient_id = s.patient_id\n           and e.occurred_at >= now() - interval '14 days'\n           and e.occurred_at <  now() - interval '7 days')            as seizures_prev_7d,\n       (select count(*) from seizure_events e\n         where e.patient_id = s.patient_id\n           and e.occurred_at >= now() - interval '7 days'\n           and e.duration_source = 'measured')                        as measured_7d,\n       (select count(*) from seizure_events e\n         where e.patient_id = s.patient_id\n           and e.occurred_at >= now() - interval '7 days'\n           and e.video_file_id is not null)                           as videos_7d,\n       (select array_agg(distinct trig)\n          from seizure_events e, unnest(e.suspected_triggers) as trig\n         where e.patient_id = s.patient_id\n           and e.occurred_at >= now() - interval '30 days')            as triggers_30d\nfrom v_weekly_seizure_summary s\njoin v_weekly_adherence a on a.patient_id = s.patient_id\nwhere s.chat_id is not null;",
+        "options": {}
+      },
+      "id": "gather-weekly-metrics",
+      "name": "Gather Weekly Metrics",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -180,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "Write a short weekly summary for a family living with epilepsy, and for the nurse they will show it to. Warm, plain language, no jargon. Maximum 150 words.\n\nPatient: {{ $json.display_name }} ({{ $json.patient_code }})\nSeizures this week: {{ $json.seizures_7d }} (previous week: {{ $json.seizures_prev_7d }})\nOf those, timed precisely by Seizure Mode: {{ $json.measured_7d }}\nLongest seizure: {{ $json.longest_seconds }} seconds\nSeizures with injury: {{ $json.injuries_7d }}\nVideo clips recorded: {{ $json.videos_7d }}\nRecords needing confirmation: {{ $json.uncertain_7d }}\nMedication adherence: {{ $json.adherence_pct_7d }}% ({{ $json.doses_taken_7d }} of {{ $json.doses_scheduled_7d }} doses)\nTriggers recorded in the last 30 days: {{ $json.triggers_30d }}\n\nRules:\n- Report the numbers. Do NOT diagnose, do NOT suggest any change to medication or dose.\n- Where a duration was measured rather than remembered, say so - it is what makes this record trustworthy.\n- If seizures went up compared with last week, or adherence is below 80%, say clearly that this is worth raising at the next clinic visit.\n- If there were no seizures this week, say so encouragingly and remind them to keep taking the medicine - stopping is what brings seizures back.\n- If any records need confirmation, mention them as uncertain rather than as fact.\n- End with exactly this line: \"Show this to your health worker at your next visit.\"\n",
+        "messages": {}
+      },
+      "id": "write-summary",
+      "name": "Write Summary",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.5,
+      "position": [
+        80,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "mode": "list",
+          "value": "REPLACE_WITH_EJOCHAT_MODEL_ID"
+        },
+        "options": {
+          "temperature": 0.4
+        }
+      },
+      "id": "ejochat-model",
+      "name": "EjoChat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        80,
+        500
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "REPLACE_EJOCHAT_CRED_ID",
+          "name": "EjoChat API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "insert into reports (patient_id, period_start, period_end, metrics, summary_text)\nvalues ($1::uuid, current_date - 7, current_date, $2::jsonb, $3)\nreturning id;",
+        "options": {
+          "queryReplacement": "={{ $('Gather Weekly Metrics').item.json.patient_id }}, {{ JSON.stringify($('Gather Weekly Metrics').item.json) }}, {{ $json.text }}"
+        }
+      },
+      "id": "store-report",
+      "name": "Store Report",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        340,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Gather Weekly Metrics').item.json.chat_id }}",
+        "text": "=📋 Your week with Amagara\n\n{{ $('Write Summary').item.json.text }}\n\n---\nAmagara is not a doctor and cannot change your treatment. In an emergency, call 912.",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "send-summary",
+      "name": "Send Summary",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        600,
+        300
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_TG_CRED_ID",
+          "name": "Amagara Telegram Bot"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Weekly Sunday 18:00": {
+      "main": [
+        [
+          {
+            "node": "Gather Weekly Metrics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gather Weekly Metrics": {
+      "main": [
+        [
+          {
+            "node": "Write Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write Summary": {
+      "main": [
+        [
+          {
+            "node": "Store Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Store Report": {
+      "main": [
+        [
+          {
+            "node": "Send Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "EjoChat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Write Summary",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Africa/Kigali"
+  },
+  "tags": [
+    {
+      "name": "amagara"
+    }
+  ]
+}

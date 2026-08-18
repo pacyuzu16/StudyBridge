@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StudyBridge</title>
+<style>
+  :root{
+    --bg:#f6f7f9; --panel:#ffffff; --ink:#16181d; --muted:#6b7280; --line:#e4e7ec;
+    --accent:#2f6fed; --accent-soft:#e8f0fe; --warn:#b45309; --warn-soft:#fef3c7;
+    --good:#0f7b52; --good-soft:#dcfce7; --bar:#eceef2;
+    --radius:14px; --mono:ui-monospace,SFMono-Regular,Menlo,monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;
+  }
+  @media (prefers-color-scheme:dark){
+    :root{
+      --bg:#0f1115; --panel:#171a21; --ink:#e9ecf1; --muted:#9aa3b2; --line:#252a34;
+      --accent:#6f9bff; --accent-soft:#1b2740; --warn:#fbbf24; --warn-soft:#3a2f14;
+      --good:#4ade80; --good-soft:#14301f; --bar:#252a34;
+    }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);
+       font-size:15px;line-height:1.55;-webkit-font-smoothing:antialiased}
+  header{display:flex;align-items:center;gap:12px;padding:14px 20px;
+         border-bottom:1px solid var(--line);background:var(--panel);flex-wrap:wrap}
+  .logo{font-weight:700;letter-spacing:-.02em;font-size:17px}
+  .logo span{color:var(--accent)}
+  .tag{font-size:12px;color:var(--muted)}
+  header .sp{flex:1}
+  select,input,button{font:inherit;color:inherit;background:var(--panel);
+         border:1px solid var(--line);border-radius:9px;padding:7px 11px}
+  button{cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+  button:disabled{opacity:.5;cursor:not-allowed}
+
+  main{display:grid;grid-template-columns:1fr 330px;gap:18px;padding:18px;
+       max-width:1180px;margin:0 auto;align-items:start}
+  @media(max-width:860px){main{grid-template-columns:1fr}}
+
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+  .card h2{margin:0;padding:13px 16px;font-size:13px;letter-spacing:.04em;text-transform:uppercase;
+           color:var(--muted);border-bottom:1px solid var(--line);font-weight:600}
+
+  #log{height:min(62vh,540px);overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:12px}
+  .msg{max-width:82%;padding:10px 14px;border-radius:14px;white-space:pre-wrap;word-wrap:break-word}
+  .student{align-self:flex-end;background:var(--accent);color:#fff;border-bottom-right-radius:4px}
+  .tutor{align-self:flex-start;background:var(--bar);border-bottom-left-radius:4px}
+  .refused{border-left:3px solid var(--warn);background:var(--warn-soft)}
+  .badge{display:inline-block;font-size:11px;font-weight:700;letter-spacing:.05em;
+         text-transform:uppercase;color:var(--warn);margin-bottom:6px}
+  .thinking{color:var(--muted);font-style:italic}
+
+  form{display:flex;gap:9px;padding:13px 16px;border-top:1px solid var(--line)}
+  form input{flex:1}
+
+  .skill{padding:9px 16px;border-bottom:1px solid var(--line)}
+  .skill:last-child{border-bottom:none}
+  .skill .row{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+  .skill .nm{font-size:13px}
+  .skill .code{font-family:var(--mono);font-size:11px;color:var(--muted)}
+  .track{height:6px;background:var(--bar);border-radius:99px;margin-top:6px;overflow:hidden}
+  .fill{height:100%;background:var(--accent);border-radius:99px;width:0;
+        transition:width .7s cubic-bezier(.2,.8,.2,1)}
+  .fill.done{background:var(--good)}
+  .tick{color:var(--good);font-weight:700}
+  .empty{padding:16px;color:var(--muted);font-size:13px}
+
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:8px 16px;border-bottom:1px solid var(--line)}
+  th{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
+  td.num{font-family:var(--mono)}
+  tr.gap td{background:var(--warn-soft)}
+  .note{padding:11px 16px;font-size:12px;color:var(--muted);border-top:1px solid var(--line)}
+  .hidden{display:none}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="logo">Study<span>Bridge</span></div>
+  <div class="tag">the tutor that won't give you the answer</div>
+  <div class="sp"></div>
+  <input id="who" size="9" title="Student code">
+  <select id="topic">
+    <option value="quadratic-equations">Quadratic Equations</option>
+    <option value="linear-equations">Linear Equations</option>
+    <option value="simultaneous-equations">Simultaneous Equations</option>
+  </select>
+  <button id="teacherBtn">Teacher view</button>
+</header>
+
+<main>
+  <section class="card" id="studentPane">
+    <h2>Tutor</h2>
+    <div id="log"></div>
+    <form id="f">
+      <input id="msg" placeholder="Ask about a topic, or paste the problem you're stuck on…" autocomplete="off">
+      <button class="primary" id="send">Send</button>
+    </form>
+  </section>
+
+  <aside class="card">
+    <h2>What you can do</h2>
+    <div id="mastery"><div class="empty">Answer something and this fills in.</div></div>
+    <div class="note">Mastery is computed from your graded attempts by the database — not claimed by the AI.</div>
+  </aside>
+
+  <section class="card hidden" id="teacherPane" style="grid-column:1/-1">
+    <h2>Class view — what S4 is stuck on</h2>
+    <table id="gaps"><thead><tr>
+      <th>Sub-skill</th><th>Topic</th><th>Practised</th><th>Avg</th><th>Struggling</th>
+    </tr></thead><tbody></tbody></table>
+    <div class="note">Highlighted rows are where the class average is below 0.5 — reteach these first.</div>
+  </section>
+</main>
+
+<script>
+// ── CONFIG ──────────────────────────────────────────────────────────────────
+// Paste your n8n Production webhook URL here (Webhook node → "Production URL").
+const ENDPOINT = "https://YOUR-N8N-INSTANCE/webhook/studybridge";
+// ────────────────────────────────────────────────────────────────────────────
+
+const $ = s => document.querySelector(s);
+const log = $("#log"), mastery = $("#mastery"), who = $("#who"), topic = $("#topic");
+
+who.value = localStorage.getItem("sb_student") || "S4-DEMO";
+who.onchange = () => localStorage.setItem("sb_student", who.value.trim() || "S4-DEMO");
+
+function bubble(text, cls) {
+  const d = document.createElement("div");
+  d.className = "msg " + cls;
+  if (cls.includes("refused")) {
+    const b = document.createElement("div");
+    b.className = "badge";
+    b.textContent = "◆ answer withheld";
+    d.appendChild(b);
+    d.appendChild(document.createTextNode(text));
+  } else {
+    d.textContent = text;
+  }
+  log.appendChild(d);
+  log.scrollTop = log.scrollHeight;
+  return d;
+}
+
+function drawMastery(rows) {
+  if (!rows || !rows.length) return;
+  mastery.innerHTML = "";
+  for (const r of rows) {
+    const pct = Math.round((r.score || 0) * 100);
+    const el = document.createElement("div");
+    el.className = "skill";
+    el.innerHTML =
+      '<div class="row"><span class="nm">' + r.name + (r.mastered ? ' <span class="tick">✓</span>' : '') +
+      '</span><span class="code">' + r.code + '</span></div>' +
+      '<div class="track"><div class="fill' + (r.mastered ? ' done' : '') + '"></div></div>';
+    mastery.appendChild(el);
+    requestAnimationFrame(() => el.querySelector(".fill").style.width = pct + "%");
+  }
+}
+
+async function post(payload) {
+  const res = await fetch(ENDPOINT, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  return res.json();
+}
+
+$("#f").onsubmit = async (e) => {
+  e.preventDefault();
+  const text = $("#msg").value.trim();
+  if (!text) return;
+  $("#msg").value = "";
+  $("#send").disabled = true;
+  bubble(text, "student");
+  const wait = bubble("thinking…", "tutor thinking");
+
+  try {
+    const data = await post({
+      action: "tutor",
+      student_code: who.value.trim() || "S4-DEMO",
+      message: text,
+      topic_slug: topic.value,
+    });
+    wait.remove();
+    bubble(data.reply || "(no reply)", "tutor" + (data.refused ? " refused" : ""));
+    drawMastery(data.mastery);
+  } catch (err) {
+    wait.remove();
+    bubble("Couldn't reach the tutor: " + err.message +
+           "\n\nCheck ENDPOINT in web/index.html, that the n8n workflow is Active, and that CORS is set.",
+           "tutor refused");
+  } finally {
+    $("#send").disabled = false;
+    $("#msg").focus();
+  }
+};
+
+$("#teacherBtn").onclick = async () => {
+  const pane = $("#teacherPane"), showing = !pane.classList.contains("hidden");
+  if (showing) { pane.classList.add("hidden"); $("#teacherBtn").textContent = "Teacher view"; return; }
+  pane.classList.remove("hidden");
+  $("#teacherBtn").textContent = "Hide teacher view";
+  try {
+    const data = await post({ action: "class" });
+    const tb = $("#gaps tbody");
+    tb.innerHTML = "";
+    for (const g of data.gaps || []) {
+      const tr = document.createElement("tr");
+      if (Number(g.avg_score) < 0.5) tr.className = "gap";
+      tr.innerHTML = "<td>" + g.subskill + ' <span class="code">' + g.code + "</span></td>" +
+                     "<td>" + g.topic + "</td>" +
+                     '<td class="num">' + g.students_practised + "</td>" +
+                     '<td class="num">' + Number(g.avg_score).toFixed(2) + "</td>" +
+                     '<td class="num">' + g.struggling + "</td>";
+      tb.appendChild(tr);
+    }
+  } catch (err) {
+    $("#gaps tbody").innerHTML = '<tr><td colspan="5">Could not load: ' + err.message + "</td></tr>";
+  }
+};
+
+bubble("Muraho! I'm StudyBridge.\n\nI won't give you answers — I'll get you to them. " +
+       "Tell me what you're stuck on.", "tutor");
+</script>
+</body>
+</html>

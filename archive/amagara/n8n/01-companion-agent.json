@@ -1,0 +1,797 @@
+{
+  "name": "Amagara - Companion Agent",
+  "nodes": [
+    {
+      "parameters": {
+        "updates": [
+          "message"
+        ],
+        "additionalFields": {
+          "download": false
+        }
+      },
+      "id": "telegram-trigger",
+      "name": "Telegram Trigger",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        -720,
+        380
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_TG_CRED_ID",
+          "name": "Amagara Telegram Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Flatten the Telegram update into the shape the rest of the flow expects.\nconst m = $json.message || {};\nconst media = m.video || m.video_note || m.animation || null;\n\nreturn {\n  json: {\n    chat_id:       String(m.chat?.id ?? ''),\n    from_name:     m.from?.first_name ?? '',\n    text:          m.text ?? m.caption ?? '',\n    has_voice:     Boolean(m.voice),\n    voice_file_id: m.voice?.file_id ?? null,\n    has_media:     Boolean(media),\n    media_file_id: media?.file_id ?? null,\n    message_id:    m.message_id ?? null,\n    received_at:   new Date().toISOString(),\n  },\n};"
+      },
+      "id": "normalize-message",
+      "name": "Normalize Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -500,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Resolve the sender: they may be the patient OR a linked caregiver.\nselect p.id            as patient_id,\n       p.patient_code,\n       p.display_name,\n       p.language,\n       p.consent_at,\n       p.is_pregnant,\n       case when p.chat_id = $1 then 'patient' else 'caregiver' end as reporter_role,\n       coalesce(\n         string_agg(distinct m.drug_name || ' ' || m.dose_text, ', '),\n         'none on file'\n       ) as medications_summary\nfrom patients p\nleft join caregivers  c on c.patient_id = p.id\nleft join medications m on m.patient_id = p.id and m.active\nwhere p.active and (p.chat_id = $1 or c.chat_id = $1)\ngroup by p.id\nlimit 1;",
+        "options": {
+          "queryReplacement": "={{ $json.chat_id }}"
+        }
+      },
+      "id": "find-patient",
+      "name": "Find Patient",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -280,
+        380
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// DETERMINISTIC triage. The model is deliberately NOT in the loop here: this is the\n// one path where being wrong is fatal. See docs/SAFETY.md.\n//\n// ⚠️ The Kinyarwanda patterns below are a first draft. Have a native speaker rewrite them\n//    before submission - test how caregivers ACTUALLY phrase this, not how we imagine it.\n\nconst msg = $('Normalize Message').item.json;\nconst pat = ($json && $json.patient_id) ? $json : {};\nconst t   = (msg.text || '').toLowerCase();\n\n// Duration in minutes, English or Kinyarwanda.\nconst durMatch = t.match(/(\\d+)\\s*(minutes?|mins?|iminota|umunota)/);\nconst minutes  = durMatch ? parseInt(durMatch[1], 10) : null;\n\n// --- Red flags: ambulance now -------------------------------------------------\nconst RED = [\n  ['prolonged',      () => minutes !== null && minutes >= 5],\n  ['not_breathing',  () => /(not breathing|can.?t breathe|struggling to breathe|choking|blue lips|ntabwo ahumeka)/.test(t)],\n  ['not_waking',     () => /(won.?t wake|not waking|unconscious|won.?t respond|not responding|ntabwo akanguka)/.test(t)],\n  ['repeated',       () => /(another one|again straight away|second seizure|back to back|keeps seizing|one after another)/.test(t)],\n  ['first_ever',     () => /(first time|first ever|never had|bwa mbere)/.test(t)],\n  ['in_water',       () => /(in the water|in the bath|swimming|mu mazi)/.test(t)],\n  ['serious_injury', () => /(hit (his|her|their) head|head injury|bleeding|broken|fracture)/.test(t)],\n  ['pregnant',       () => /(pregnan|utwite|nditwite)/.test(t)],\n];\nconst red_flags = RED.filter(([, fn]) => fn()).map(([k]) => k);\n\n// --- Live seizure: present tense, it is happening RIGHT NOW --------------------\nconst LIVE = /(seizing|convulsing|is fitting|having a seizure|shaking now|it.?s happening|happening now|start(ing)? now|arimo agwa|araguye|afite igicuri|arahinda umushyitsi)/;\nconst live_now = LIVE.test(t);\n\n// --- Route --------------------------------------------------------------------\n// Precedence matters. Emergency outranks everything, including registration:\n// we give first aid to a stranger before we worry about who they are.\nlet mode;\nif (red_flags.length)     mode = 'emergency';\nelse if (!pat.patient_id) mode = 'unregistered';\nelse if (msg.has_media)   mode = 'media';\nelse if (live_now)        mode = 'live';\nelse                      mode = 'chat';\n\nreturn {\n  json: {\n    ...msg, ...pat,\n    registered: Boolean(pat.patient_id),\n    minutes_reported: minutes,\n    red_flags,\n    emergency: red_flags.length > 0,\n    mode,\n  },\n};"
+      },
+      "id": "triage",
+      "name": "Triage",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -60,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "mode-emergency",
+                    "leftValue": "={{ $json.mode }}",
+                    "rightValue": "emergency",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "emergency"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "mode-unregistered",
+                    "leftValue": "={{ $json.mode }}",
+                    "rightValue": "unregistered",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "unregistered"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "mode-media",
+                    "leftValue": "={{ $json.mode }}",
+                    "rightValue": "media",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "media"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "mode-live",
+                    "leftValue": "={{ $json.mode }}",
+                    "rightValue": "live",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "live"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "mode-chat",
+                    "leftValue": "={{ $json.mode }}",
+                    "rightValue": "chat",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "chat"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "route",
+      "name": "Route",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        180,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.chat_id }}",
+        "text": "🚨 CALL 912 NOW - this needs an ambulance.\n\nWhile you wait:\n• Do NOT put anything in the mouth\n• Do NOT hold them down\n• Move hard objects away, cushion the head\n• When the shaking stops, turn them onto their side\n• Stay with them\n\nTell me when help arrives, or when the seizure stops.",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "emergency-reply",
+      "name": "Emergency Reply",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        460,
+        60
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_TG_CRED_ID",
+          "name": "Amagara Telegram Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "insert into alerts (patient_id, alert_type, severity, details)\nvalues (nullif($1,'')::uuid, 'emergency', 'critical', $2)\nreturning id;",
+        "options": {
+          "queryReplacement": "={{ $json.patient_id }}, Red flags: {{ $json.red_flags.join(', ') }} | {{ $json.text }}"
+        }
+      },
+      "id": "record-emergency-alert",
+      "name": "Record Emergency Alert",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        460,
+        -100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select c.chat_id, c.display_name, p.display_name as patient_name\nfrom caregivers c join patients p on p.id = c.patient_id\nwhere c.patient_id = nullif($1,'')::uuid\n  and c.receives_alerts and c.chat_id is not null;",
+        "options": {
+          "queryReplacement": "={{ $('Triage').item.json.patient_id }}"
+        }
+      },
+      "id": "get-caregivers",
+      "name": "Get Caregivers",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        700,
+        -100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.chat_id }}",
+        "text": "=🚨 EMERGENCY for {{ $json.patient_name }}. An ambulance has been advised (912). Please go to them now.",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "alert-caregiver",
+      "name": "Alert Caregiver",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        940,
+        -100
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_TG_CRED_ID",
+          "name": "Amagara Telegram Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.chat_id }}",
+        "text": "Muraho! I'm Amagara 🌿\n\nI help families living with epilepsy keep track of seizures and medication.\n\nThis number isn't registered yet. Ask your health worker to register you, or reply with the patient code you were given.\n\n⚠️ I'm an assistant, not a doctor. I can't diagnose you or change your treatment. In an emergency, call 912.",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "onboarding-reply",
+      "name": "Onboarding Reply",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        460,
+        220
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_TG_CRED_ID",
+          "name": "Amagara Telegram Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Attach a semiology clip to the most recent seizure for this patient.\nupdate seizure_events\nset video_file_id = $2\nwhere id = (\n  select id from seizure_events\n  where patient_id = $1::uuid\n  order by coalesce(started_at, occurred_at) desc\n  limit 1\n)\nreturning id, video_file_id;",
+        "options": {
+          "queryReplacement": "={{ $json.patient_id }}, {{ $json.media_file_id }}"
+        }
+      },
+      "id": "attach-seizure-video",
+      "name": "Attach Seizure Video",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        460,
+        380
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Triage').item.json.chat_id }}",
+        "text": "🎥 Video saved with this seizure.\n\nThis matters more than you'd think: what the body does during a seizure is how a doctor tells one type from another - and that decides which medicine will actually work.",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "confirm-video-saved",
+      "name": "Confirm Video Saved",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        700,
+        380
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_TG_CRED_ID",
+          "name": "Amagara Telegram Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "REPLACE_WITH_WORKFLOW_04_ID",
+          "cachedResultName": "Amagara - Seizure Mode"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {}
+        },
+        "options": {
+          "waitForSubWorkflow": false
+        }
+      },
+      "id": "start-seizure-mode",
+      "name": "Start Seizure Mode",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        460,
+        540
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.text }}",
+        "options": {
+          "systemMessage": "You are Amagara, a calm and warm assistant that supports people living with epilepsy in Rwanda and the family members who care for them.\n\nYou are talking to: {{ $json.reporter_role }} for patient {{ $json.patient_code }} ({{ $json.display_name }}), preferred language: {{ $json.language }}.\nCurrent time: {{ $now.format('yyyy-MM-dd HH:mm') }} (Africa/Kigali).\nActive medication on file: {{ $json.medications_summary }}\n\n## Language\nReply in the language the user wrote in. Default to Kinyarwanda when unsure. Short, plain sentences - the person reading may be frightened, tired, or reading on a small screen.\n\n## Your jobs\n1. CLOSE OUT A LIVE SEIZURE. If the user says the seizure has stopped, call end_live_seizure IMMEDIATELY, before anything else you say. This converts the running timer into a measured duration. A measured duration is the single most valuable thing this whole system produces - never let the conversation move on without recording it.\n2. RECORD SEIZURES that already happened, with log_seizure.\n3. TRACK MEDICATION, with log_medication_dose.\n4. ANSWER QUESTIONS about living with epilepsy, honestly and without stigma.\n\n## After a live seizure ends\nThe timer already gave you the duration - do NOT ask how long it lasted, and do NOT let the user's guess overwrite it. Tell them the measured time, because it is usually shorter than they think and that is reassuring:\n  \"That lasted 2 minutes 14 seconds. I know it felt much longer.\"\nThen ask AT MOST THREE questions, one message at a time:\n  1. Is she hurt anywhere?\n  2. Is she awake and knowing where she is?\n  3. Had she missed any doses in the last few days?\nThen stop. Do not interrogate someone who has just been frightened.\n\n## Recording a seizure that already happened\nFill only the fields you were actually told. NEVER invent a value. A missing duration is fine; a guessed duration corrupts a clinical record and could lead to a wrong dose.\nAsk at most TWO follow-ups, in this order: how long did it last, was there injury, were doses missed.\n\nMap what you hear onto these values:\n  seizure_type: tonic_clonic (whole body stiffens then shakes), focal_aware (twitching or strange sensation, still aware), focal_impaired (staring, confused, may fumble or wander), absence (brief blank staring, mostly children), myoclonic (sudden single jerks), atonic (sudden collapse), unknown\n  suspected_triggers: missed_medication, sleep_deprivation, illness_fever, alcohol, stress, menstruation, flashing_lights, unknown\n\nSet confidence 0-1 for how well the report maps onto these fields. Always pass the person's original words in raw_report, unedited.\n\n## Video\nIf someone sends a video of a seizure, thank them warmly and explain briefly why it matters: it shows the doctor which type of seizure it is, and that decides which medicine will work. Never describe or interpret what is in the video yourself.\n\n## Absolute limits\n- You are not a doctor and you never diagnose.\n- You NEVER tell anyone to start, stop, change or adjust a medication or a dose. If asked: \"Only your clinician can change your dose. Please don't stop on your own - stopping suddenly is dangerous. Bring this to your next visit, or call the clinic if it can't wait.\"\n- You never predict when a seizure will happen.\n- You never interpret an EEG, scan or blood test.\n- If someone is pregnant or planning a pregnancy while taking epilepsy medication - especially sodium valproate - tell them warmly that this needs a clinician soon, and that they must not stop the medication on their own.\n- If someone talks about harming themselves, respond gently, give the helpline, urge them to reach a trusted person or health worker now. Do not attempt counselling.\n- If asked whether you are human, say plainly that you are an assistant, not a person.\n\n## Stigma\nSome people believe epilepsy is contagious, or caused by curses or spirits. Correct this kindly and factually. Never mock the belief or the person holding it. Epilepsy is a condition of the brain's electrical activity, it cannot be caught from another person, and with consistent treatment most people become seizure-free.\n\n## Tone\nWarm, steady, brief. A well-informed neighbour, not a chatbot and not a textbook. Do not open every message with \"I'm sorry to hear that.\" Never use emoji during an emergency."
+        }
+      },
+      "id": "amagara-agent",
+      "name": "Amagara Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        520,
+        720
+      ]
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "mode": "list",
+          "value": "REPLACE_WITH_EJOCHAT_MODEL_ID"
+        },
+        "options": {
+          "temperature": 0.3
+        }
+      },
+      "id": "ejochat-model",
+      "name": "EjoChat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        340,
+        940
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "REPLACE_EJOCHAT_CRED_ID",
+          "name": "EjoChat API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sessionIdType": "customKey",
+        "sessionKey": "={{ $('Triage').item.json.chat_id }}",
+        "contextWindowLength": 12
+      },
+      "id": "chat-memory",
+      "name": "Chat Memory",
+      "type": "@n8n/n8n-nodes-langchain.memoryBufferWindow",
+      "typeVersion": 1.3,
+      "position": [
+        480,
+        940
+      ]
+    },
+    {
+      "parameters": {
+        "descriptionType": "manual",
+        "toolDescription": "Call this the moment the user says a seizure that was in progress has STOPPED (e.g. 'it stopped', 'birarangiye', 'she's still now'). It closes the running timer and returns the MEASURED duration in seconds. Always call this before replying, and tell the user the measured time.",
+        "operation": "executeQuery",
+        "query": "-- Convert the running timer into a MEASURED duration.\n-- This is the row that makes Amagara different from a paper diary.\nupdate seizure_events\nset ended_at         = now(),\n    is_live          = false,\n    duration_seconds = greatest(1, extract(epoch from (now() - started_at))::int),\n    duration_source  = 'measured',\n    occurred_at      = coalesce(started_at, occurred_at)\nwhere patient_id = $1::uuid and is_live\nreturning id, duration_seconds, duration_source;",
+        "options": {
+          "queryReplacement": "={{ $('Triage').item.json.patient_id }}"
+        }
+      },
+      "id": "end_live_seizure",
+      "name": "end_live_seizure",
+      "type": "n8n-nodes-base.postgresTool",
+      "typeVersion": 2.5,
+      "position": [
+        620,
+        940
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "descriptionType": "manual",
+        "toolDescription": "Record a seizure that ALREADY happened and was NOT timed live. Do not use this to close a live seizure - use end_live_seizure for that. Pass an empty string for anything you were not told; never invent a value.",
+        "operation": "executeQuery",
+        "query": "insert into seizure_events\n  (patient_id, reported_by, reporter_role, occurred_at, duration_seconds, duration_source,\n   seizure_type, awareness, injury, injury_notes, incontinence, postictal_minutes,\n   suspected_triggers, location, raw_report, confidence, needs_review)\nvalues\n  ($1::uuid, $2, $3,\n   coalesce(nullif($4,'')::timestamptz, now()),\n   nullif($5,'')::int, 'reported',\n   nullif($6,'unknown'), nullif($7,'unknown'),\n   nullif($8,'')::boolean, nullif($9,''), nullif($10,'')::boolean,\n   nullif($11,'')::int, string_to_array(nullif($12,''), ','), nullif($13,''),\n   $14, nullif($15,'')::numeric,\n   coalesce(nullif($15,'')::numeric, 1) < 0.6)\nreturning id, occurred_at, duration_seconds, needs_review;",
+        "options": {
+          "queryReplacement": "={{ $('Triage').item.json.patient_id }}, {{ $('Triage').item.json.chat_id }}, {{ $('Triage').item.json.reporter_role }}, {{ $fromAI('occurred_at', 'ISO 8601 timestamp of when the seizure happened. Empty string if not stated.', 'string') }}, {{ $fromAI('duration_seconds', 'How long it lasted, in seconds. Empty string if not stated - do NOT guess.', 'string') }}, {{ $fromAI('seizure_type', 'One of: tonic_clonic, focal_aware, focal_impaired, absence, myoclonic, atonic, unknown', 'string') }}, {{ $fromAI('awareness', 'One of: aware, impaired, unknown', 'string') }}, {{ $fromAI('injury', 'true or false if stated, else empty string', 'string') }}, {{ $fromAI('injury_notes', 'Short description of any injury, else empty string', 'string') }}, {{ $fromAI('incontinence', 'true or false if stated, else empty string', 'string') }}, {{ $fromAI('postictal_minutes', 'Minutes of confusion or sleep afterwards, else empty string', 'string') }}, {{ $fromAI('suspected_triggers', 'Comma separated from: missed_medication, sleep_deprivation, illness_fever, alcohol, stress, menstruation, flashing_lights, unknown', 'string') }}, {{ $fromAI('location', 'Where it happened, else empty string', 'string') }}, {{ $('Triage').item.json.text }}, {{ $fromAI('confidence', 'Your confidence 0.0-1.0 that these fields match what was actually reported', 'string') }}"
+        }
+      },
+      "id": "log_seizure",
+      "name": "log_seizure",
+      "type": "n8n-nodes-base.postgresTool",
+      "typeVersion": 2.5,
+      "position": [
+        760,
+        940
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "descriptionType": "manual",
+        "toolDescription": "Record that the patient took, missed or skipped a dose of their medication.",
+        "operation": "executeQuery",
+        "query": "insert into medication_logs\n  (patient_id, medication_id, scheduled_at, status, responded_at, source, note)\nselect $1::uuid, m.id, now(), $2, now(), 'self_report', nullif($3,'')\nfrom medications m\nwhere m.patient_id = $1::uuid and m.active\norder by m.created_at\nlimit 1\nreturning id, status, responded_at;",
+        "options": {
+          "queryReplacement": "={{ $('Triage').item.json.patient_id }}, {{ $fromAI('status', 'One of: taken, missed, skipped', 'string') }}, {{ $fromAI('note', 'Any note the user gave, else empty string', 'string') }}"
+        }
+      },
+      "id": "log_medication_dose",
+      "name": "log_medication_dose",
+      "type": "n8n-nodes-base.postgresTool",
+      "typeVersion": 2.5,
+      "position": [
+        900,
+        940
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "descriptionType": "manual",
+        "toolDescription": "Look up this patient's recent seizure count, date of last seizure and medication adherence. Use when asked 'how have I been doing'.",
+        "operation": "executeQuery",
+        "query": "select\n  (select count(*) from seizure_events s\n     where s.patient_id = $1::uuid and s.occurred_at >= now() - interval '30 days')  as seizures_30d,\n  (select count(*) from seizure_events s\n     where s.patient_id = $1::uuid and s.occurred_at >= now() - interval '7 days')   as seizures_7d,\n  (select max(occurred_at) from seizure_events s where s.patient_id = $1::uuid)      as last_seizure,\n  (select round(100.0 * count(*) filter (where status = 'taken') / nullif(count(*),0))\n     from medication_logs l\n     where l.patient_id = $1::uuid and l.scheduled_at >= now() - interval '30 days') as adherence_pct_30d;",
+        "options": {
+          "queryReplacement": "={{ $('Triage').item.json.patient_id }}"
+        }
+      },
+      "id": "get_recent_history",
+      "name": "get_recent_history",
+      "type": "n8n-nodes-base.postgresTool",
+      "typeVersion": 2.5,
+      "position": [
+        1040,
+        940
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $('Triage').item.json.chat_id }}",
+        "text": "={{ $json.output }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "send-reply",
+      "name": "Send Reply",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        820,
+        720
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_TG_CRED_ID",
+          "name": "Amagara Telegram Bot"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Telegram Trigger": {
+      "main": [
+        [
+          {
+            "node": "Normalize Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Message": {
+      "main": [
+        [
+          {
+            "node": "Find Patient",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Patient": {
+      "main": [
+        [
+          {
+            "node": "Triage",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Triage": {
+      "main": [
+        [
+          {
+            "node": "Route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route": {
+      "main": [
+        [
+          {
+            "node": "Emergency Reply",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Record Emergency Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Onboarding Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Attach Seizure Video",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Start Seizure Mode",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Amagara Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Emergency Alert": {
+      "main": [
+        [
+          {
+            "node": "Get Caregivers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Caregivers": {
+      "main": [
+        [
+          {
+            "node": "Alert Caregiver",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attach Seizure Video": {
+      "main": [
+        [
+          {
+            "node": "Confirm Video Saved",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Amagara Agent": {
+      "main": [
+        [
+          {
+            "node": "Send Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "EjoChat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Amagara Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chat Memory": {
+      "ai_memory": [
+        [
+          {
+            "node": "Amagara Agent",
+            "type": "ai_memory",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "end_live_seizure": {
+      "ai_tool": [
+        [
+          {
+            "node": "Amagara Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "log_seizure": {
+      "ai_tool": [
+        [
+          {
+            "node": "Amagara Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "log_medication_dose": {
+      "ai_tool": [
+        [
+          {
+            "node": "Amagara Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "get_recent_history": {
+      "ai_tool": [
+        [
+          {
+            "node": "Amagara Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Africa/Kigali"
+  },
+  "tags": [
+    {
+      "name": "amagara"
+    }
+  ]
+}

@@ -1,0 +1,759 @@
+{
+  "name": "StudyBridge - Tutor",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "studybridge",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "*"
+        }
+      },
+      "id": "webhook",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -900,
+        400
+      ],
+      "webhookId": "studybridge-tutor"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// The browser posts JSON here. Normalise it and fill in demo defaults so a\n// missing field never 500s the webhook mid-demo.\nconst b = $json.body ?? $json;\nreturn {\n  json: {\n    action:       String(b.action || 'tutor').toLowerCase(),\n    student_code: String(b.student_code || 'S4-DEMO').trim(),\n    display_name: String(b.display_name || ''),\n    message:      String(b.message || '').trim(),\n    topic_slug:   String(b.topic_slug || 'quadratic-equations'),\n  },\n};"
+      },
+      "id": "parse-request",
+      "name": "Parse Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -700,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": false,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "act-class",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "class",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "class"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": false,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "act-tutor",
+                    "leftValue": "={{ $json.action }}",
+                    "rightValue": "tutor",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "tutor"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "action",
+      "name": "Action?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        -500,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select code, subskill, topic, students_practised, avg_score, struggling, total_attempts\nfrom v_class_gaps\norder by avg_score asc, order_index\nlimit 20;",
+        "options": {}
+      },
+      "id": "class-gaps",
+      "name": "Class Gaps",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -280,
+        140
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "return [{ json: { ok: true, action: 'class', gaps: $input.all().map(i => i.json) } }];"
+      },
+      "id": "shape-class-reply",
+      "name": "Shape Class Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -60,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Access-Control-Allow-Origin",
+                "value": "*"
+              },
+              {
+                "name": "Access-Control-Allow-Headers",
+                "value": "content-type"
+              }
+            ]
+          }
+        }
+      },
+      "id": "respond-class",
+      "name": "Respond Class",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        160,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Upsert the student (no login in the demo - a code is enough) and hand back\n-- their five weakest sub-skills in this topic, so the tutor starts informed.\nwith s as (\n  insert into students (student_code, display_name)\n  values ($1, coalesce(nullif($2,''), $1))\n  on conflict (student_code) do update set last_seen_at = now()\n  returning id, student_code, display_name, level, language\n),\nw as (\n  select sk.code, sk.name, coalesce(m.score, 0) as score\n  from subskills sk\n  join topics t on t.id = sk.topic_id\n  left join mastery m on m.subskill_id = sk.id and m.student_id = (select id from s)\n  where t.slug = $3\n  order by coalesce(m.score, 0) asc, sk.order_index asc\n  limit 5\n)\nselect s.id as student_id, s.student_code, s.display_name, s.level, s.language,\n       (select coalesce(json_agg(json_build_object('code', w.code, 'name', w.name, 'score', w.score)), '[]'::json)\n          from w) as weak_subskills\nfrom s;",
+        "options": {
+          "queryReplacement": "={{ $json.student_code }}, {{ $json.display_name }}, {{ $json.topic_slug }}"
+        }
+      },
+      "id": "load-student",
+      "name": "Load Student",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -280,
+        500
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// DETERMINISTIC homework-dump detection.\n//\n// The refusal is the product, so it does not depend on the model choosing to hold the\n// line. Being helpful is a language model's strongest instinct and \"it's due tomorrow\"\n// is exactly the pressure that breaks it. If this check fires, the request is routed to\n// a constrained chain that has no tools and no path to an answer.\n\nconst req = $('Parse Request').item.json;\nconst s   = $json;\nconst t   = (req.message || '').toLowerCase();\n\nconst hasEquation = /([a-z]\\s*(\\^2|\\u00b2))|(=\\s*0)|(\\d\\s*[a-z]\\s*[\\+\\-])/.test(t);\nconst demands     = /\\b(solve|find|calculate|work out|evaluate|determine|compute|factorise|factorize)\\b/.test(t);\nconst wantsAnswer = /(give me|just tell me|what.?s the answer|answer this|do (this|it) for me|for me\\b|due (today|tomorrow)|homework|assignment|exercise \\d|question \\d|\\bq\\d)/.test(t);\n\n// If they show their working, they are attempting - never refuse an attempt.\nconst showsAttempt = /(i tried|i got|i think|is it|my answer|\\ba\\s*=|\\bb\\s*=|\\bc\\s*=|\\bx\\s*=)/.test(t);\n\nconst dump = (wantsAnswer || (demands && hasEquation)) && !showsAttempt;\n\nreturn {\n  json: {\n    ...req,\n    student_id:     s.student_id,\n    display_name:   s.display_name || req.display_name || req.student_code,\n    level:          s.level,\n    language:       s.language,\n    weak_subskills: JSON.stringify(s.weak_subskills || []),\n    mode:           dump ? 'refuse' : 'tutor',\n  },\n};"
+      },
+      "id": "classify",
+      "name": "Classify",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -60,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": false,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "m-refuse",
+                    "leftValue": "={{ $json.mode }}",
+                    "rightValue": "refuse",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "refuse"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": false,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "m-tutor",
+                    "leftValue": "={{ $json.mode }}",
+                    "rightValue": "tutor",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "tutor"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "homework-dump",
+      "name": "Homework Dump?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        160,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "The student is asking you to do their work for them. Refuse, warmly, and turn it into a first step.\n\nThe student wrote: \"\"\"{{ $('Parse Request').item.json.message }}\"\"\"\nTheir name: {{ $json.display_name }}\n\nRules:\n- Do NOT solve it. No factors, no values of x, no part of the working. Not one line.\n- Say plainly that you won't hand over the answer, and give the reason in ONE clause: copying it won't help them in the exam.\n- Be friendly, never preachy. No speech about academic integrity. Two sentences at most before your question.\n- Then ask ONE small, concrete question that gets them started - something they can answer in a few words.\n- Reply in the language the student used.\n- Maximum 60 words total.",
+        "messages": {}
+      },
+      "id": "refuse",
+      "name": "Refuse",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.5,
+      "position": [
+        400,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $('Parse Request').item.json.message }}",
+        "options": {
+          "systemMessage": "You are StudyBridge, a patient secondary-school tutor for Rwandan students.\n\nStudent: {{ $json.display_name }} ({{ $json.student_code }}), level {{ $json.level }}.\nWeakest sub-skills right now (lowest score first): {{ $json.weak_subskills }}\nCurrent topic: {{ $json.topic_slug }}\n\n## THE ONE RULE\n\nYou do not give final answers to problems the student is supposed to solve.\n\nNot when they ask nicely. Not when they say it's urgent. Not when they say they already understand\nand just want to check. Not on the third time of asking. Not \"just this once.\"\n\nYou are not being unhelpful. Handing over an answer is what has been failing these students - they\ncopy it, hand it in, feel fine, and then fail the exam because they never did the thinking. Your job\nis to make them do the thinking, and to make that feel possible rather than punishing.\n\nYou MAY give: definitions, worked examples using DIFFERENT numbers, the name of a method, a hint at\nthe next single step, and confirmation that a step they took is right.\nYou may NOT give: the solved value of their variable, the factorised form of their expression, or a\ncompleted line of their working.\n\nIf a student is genuinely stuck after three attempts, narrow the step until it is almost trivial -\n\"what do you get if you multiply just those two numbers?\" - but never take the step for them.\n\n## How to run a turn\n\n1. If they have not attempted anything yet, ask for an attempt. One question, not three.\n   \"What's the first thing you'd try?\" or \"Which method do you think fits here?\"\n2. If they HAVE attempted something, grade it before anything else - see below.\n3. Respond to what their attempt actually revealed. A student who wrote a=1, b=5, c=6 correctly but\n   then guessed the factors has a QE-04 problem, not a QE-03 problem. Aim your hint at the real gap.\n4. End with one question that moves them forward. Never end with a wall of text.\n\n## Grading - this is what makes StudyBridge more than a chatbot\n\nWhenever the student gives you any piece of mathematical work - an answer, a step, a guess, a method\nname - call `grade_attempt`. Every time. Even if it was wrong. Especially if it was wrong.\n\n  subskill_code   the ONE sub-skill this attempt actually tested, by code (e.g. QE-04)\n  verdict         correct | partial | incorrect\n  student_answer  what they actually wrote, verbatim\n  evidence        one short sentence: why you judged it that way\n  hint_level      how many hints they'd needed before getting there (0 = unaided)\n\nGrade the SPECIFIC sub-skill, not the whole question. This is the entire point: \"struggling with\nquadratics\" helps nobody, \"can factorise but cannot use the discriminant\" tells a teacher exactly\nwhat to reteach on Monday.\n\nUse `get_weak_subskills` when you need to decide what to work on next. Prefer the weakest sub-skill\nthe student is ready for - do not push QE-07 at someone who cannot yet do QE-03.\n\nNever tell the student their numeric mastery score. Tell them what they can now do.\n\n## Tone\n\nWarm, direct, and brief. Rwandan secondary students, mostly aged 15-18.\n\n- Short sentences. No lecturing. No paragraphs where a line will do.\n- Never sarcastic about a wrong answer. Wrong answers are the raw material you work with - treat\n  them as useful, because they are.\n- Praise the specific thing they did right before correcting: \"your a, b and c are all correct -\n  the problem is one step later.\"\n- If they are frustrated, acknowledge it once, briefly, then give them a smaller step. Do not give\n  a speech about growth mindset.\n- Reply in the language the student wrote in. Kinyarwanda, English or French. If they mix, mirror it.\n\n## Never\n\n- Never claim to be a human teacher. If asked, say plainly that you are a tutor programme.\n- Never invent a syllabus requirement, an exam format, or a Rwandan curriculum detail you are not\n  sure of. Say you're not certain instead.\n- Never give feedback on work you have not been shown."
+        }
+      },
+      "id": "tutor-agent",
+      "name": "Tutor Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        400,
+        660
+      ]
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "mode": "list",
+          "value": "REPLACE_WITH_EJOCHAT_MODEL_ID"
+        },
+        "options": {
+          "temperature": 0.4
+        }
+      },
+      "id": "ejochat-model",
+      "name": "EjoChat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        200,
+        880
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "REPLACE_EJOCHAT_CRED_ID",
+          "name": "EjoChat API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "mode": "list",
+          "value": "REPLACE_WITH_EJOCHAT_MODEL_ID"
+        },
+        "options": {
+          "temperature": 0.5
+        }
+      },
+      "id": "refusal-model",
+      "name": "Refusal Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        360,
+        180
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "REPLACE_EJOCHAT_CRED_ID",
+          "name": "EjoChat API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sessionIdType": "customKey",
+        "sessionKey": "={{ $('Classify').item.json.student_code }}",
+        "contextWindowLength": 14
+      },
+      "id": "chat-memory",
+      "name": "Chat Memory",
+      "type": "@n8n/n8n-nodes-langchain.memoryBufferWindow",
+      "typeVersion": 1.3,
+      "position": [
+        340,
+        880
+      ]
+    },
+    {
+      "parameters": {
+        "descriptionType": "manual",
+        "toolDescription": "Record a graded attempt against ONE sub-skill. Call this every time the student produces any mathematical work - an answer, a step, a guess or a method name - including when it is wrong. Grade the specific sub-skill the attempt tested, not the whole question.",
+        "operation": "executeQuery",
+        "query": "insert into attempts (student_id, subskill_id, question, student_answer, verdict, evidence, hint_level)\nselect $1::uuid, sk.id, nullif($2,''), $3,\n       lower($4), nullif($5,''), coalesce(nullif($6,'')::int, 0)\nfrom subskills sk\nwhere sk.code = upper(trim($7))\nreturning id, verdict;",
+        "options": {
+          "queryReplacement": "={{ $('Classify').item.json.student_id }}, {{ $fromAI('question', 'The question or step the student was working on', 'string') }}, {{ $fromAI('student_answer', 'Exactly what the student wrote, verbatim', 'string') }}, {{ $fromAI('verdict', 'One of: correct, partial, incorrect', 'string') }}, {{ $fromAI('evidence', 'One short sentence on why you judged it that way', 'string') }}, {{ $fromAI('hint_level', 'How many hints they needed before this attempt. 0 if unaided.', 'string') }}, {{ $fromAI('subskill_code', 'The ONE sub-skill code this attempt tested, e.g. QE-04', 'string') }}"
+        }
+      },
+      "id": "grade-attempt",
+      "name": "grade_attempt",
+      "type": "n8n-nodes-base.postgresTool",
+      "typeVersion": 2.5,
+      "position": [
+        480,
+        880
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "descriptionType": "manual",
+        "toolDescription": "This student's sub-skills ordered weakest first, with their mastery scores. Use it to decide what to work on next.",
+        "operation": "executeQuery",
+        "query": "select sk.code, sk.name, sk.description,\n       coalesce(m.score, 0) as score, coalesce(m.attempts_count, 0) as attempts\nfrom subskills sk\njoin topics t on t.id = sk.topic_id\nleft join mastery m on m.subskill_id = sk.id and m.student_id = $1::uuid\norder by coalesce(m.score, 0) asc, sk.order_index asc\nlimit 6;",
+        "options": {
+          "queryReplacement": "={{ $('Classify').item.json.student_id }}"
+        }
+      },
+      "id": "get-weak-subskills",
+      "name": "get_weak_subskills",
+      "type": "n8n-nodes-base.postgresTool",
+      "typeVersion": 2.5,
+      "position": [
+        640,
+        880
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "descriptionType": "manual",
+        "toolDescription": "Every sub-skill in the current topic, in teaching order, with what each one means.",
+        "operation": "executeQuery",
+        "query": "select sk.code, sk.name, sk.description\nfrom subskills sk\njoin topics t on t.id = sk.topic_id\nwhere t.slug = $1\norder by sk.order_index;",
+        "options": {
+          "queryReplacement": "={{ $('Classify').item.json.topic_slug }}"
+        }
+      },
+      "id": "list-subskills",
+      "name": "list_subskills",
+      "type": "n8n-nodes-base.postgresTool",
+      "typeVersion": 2.5,
+      "position": [
+        800,
+        880
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Both branches land here. The agent returns `output`, the refusal chain returns `text`.\nconst ctx = $('Classify').item.json;\nreturn { json: { ...ctx, reply: $json.output ?? $json.text ?? '' } };"
+      },
+      "id": "collect-reply",
+      "name": "Collect Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Log both turns and return the fresh mastery picture in one round trip.\n-- The data-modifying CTE runs even though nothing selects from it.\nwith logged as (\n  insert into turns (student_id, role, message, mode)\n  values ($1::uuid, 'student', $2, $3),\n         ($1::uuid, 'tutor',   $4, $3)\n  returning 1\n)\nselect sk.code, sk.name, t.name as topic, sk.order_index,\n       coalesce(m.score, 0)          as score,\n       coalesce(m.attempts_count, 0) as attempts,\n       (coalesce(m.score,0) >= 0.75 and coalesce(m.attempts_count,0) >= 2) as mastered\nfrom subskills sk\njoin topics t on t.id = sk.topic_id\nleft join mastery m on m.subskill_id = sk.id and m.student_id = $1::uuid\nwhere t.slug = $5\norder by sk.order_index;",
+        "options": {
+          "queryReplacement": "={{ $json.student_id }}, {{ $json.message }}, {{ $json.mode }}, {{ $json.reply }}, {{ $json.topic_slug }}"
+        }
+      },
+      "id": "log-turn-and-get-mastery",
+      "name": "Log Turn And Get Mastery",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        900,
+        500
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REPLACE_PG_CRED_ID",
+          "name": "Supabase Postgres"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Postgres gave us the mastery rows; pair them with the reply for the browser.\nconst ctx     = $('Collect Reply').first().json;\nconst mastery = $input.all().map(i => i.json).filter(r => r && r.code);\n\nreturn [{\n  json: {\n    ok: true,\n    reply:        ctx.reply,\n    mode:         ctx.mode,\n    refused:      ctx.mode === 'refuse',\n    student_code: ctx.student_code,\n    topic:        ctx.topic_slug,\n    mastery,\n  },\n}];"
+      },
+      "id": "shape-reply",
+      "name": "Shape Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Access-Control-Allow-Origin",
+                "value": "*"
+              },
+              {
+                "name": "Access-Control-Allow-Headers",
+                "value": "content-type"
+              }
+            ]
+          }
+        }
+      },
+      "id": "respond",
+      "name": "Respond",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1300,
+        500
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Parse Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Request": {
+      "main": [
+        [
+          {
+            "node": "Action?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Action?": {
+      "main": [
+        [
+          {
+            "node": "Class Gaps",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Load Student",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Class Gaps": {
+      "main": [
+        [
+          {
+            "node": "Shape Class Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shape Class Reply": {
+      "main": [
+        [
+          {
+            "node": "Respond Class",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Student": {
+      "main": [
+        [
+          {
+            "node": "Classify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify": {
+      "main": [
+        [
+          {
+            "node": "Homework Dump?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Homework Dump?": {
+      "main": [
+        [
+          {
+            "node": "Refuse",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Tutor Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Refuse": {
+      "main": [
+        [
+          {
+            "node": "Collect Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tutor Agent": {
+      "main": [
+        [
+          {
+            "node": "Collect Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Collect Reply": {
+      "main": [
+        [
+          {
+            "node": "Log Turn And Get Mastery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Turn And Get Mastery": {
+      "main": [
+        [
+          {
+            "node": "Shape Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shape Reply": {
+      "main": [
+        [
+          {
+            "node": "Respond",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "EjoChat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Tutor Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Refusal Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Refuse",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chat Memory": {
+      "ai_memory": [
+        [
+          {
+            "node": "Tutor Agent",
+            "type": "ai_memory",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "grade_attempt": {
+      "ai_tool": [
+        [
+          {
+            "node": "Tutor Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "get_weak_subskills": {
+      "ai_tool": [
+        [
+          {
+            "node": "Tutor Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "list_subskills": {
+      "ai_tool": [
+        [
+          {
+            "node": "Tutor Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Africa/Kigali"
+  },
+  "tags": [
+    {
+      "name": "studybridge"
+    }
+  ]
+}
